@@ -1,0 +1,771 @@
+// This is your Prisma schema file for Inventory & Finance Management System
+// Using PostgreSQL via Supabase
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ==================== USER & ACCESS MANAGEMENT ====================
+
+model User {
+  id        String    @id @default(uuid())
+  username  String    @unique
+  password  String // Hashed
+  fullName  String
+  email     String?   @unique
+  phone     String?
+  isActive  Boolean   @default(true)
+  lastLogin DateTime?
+
+  // Relationships
+  roleId String
+  role   Role   @relation(fields: [roleId], references: [id])
+
+  // Audit
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  // Activity tracking
+  stockEntries           Item[]                   @relation("CreatedByUser")
+  handovers              Item[]                   @relation("HandoverByUser")
+  invoicesCreated        Invoice[]                @relation("CreatedByUser")
+  invoicesCancelled      Invoice[]                @relation("InvoicesCancelled")
+  paymentsRecorded       Payment[]                @relation("RecordedByUser")
+  paymentsVoided         Payment[]                @relation("PaymentsVoided")
+  vendorPaymentsCreated  VendorPayment[]          @relation("VendorPaymentsCreated")
+  inventoryMovements     InventoryMovement[]      @relation("InventoryMovements")
+  itemReservations       ItemReservation[]        @relation("ReservedByUser")
+  inventoryStatusChanges InventoryStatusHistory[] @relation("InventoryStatusChanges")
+  poBillAudits           POBillAudit[]            @relation("POBillAudits")
+  invoicePaymentAudits   InvoicePaymentAudit[]    @relation("InvoicePaymentAudits")
+
+  @@index([roleId])
+  @@index([deletedAt])
+}
+
+model Role {
+  id          String  @id @default(uuid())
+  name        String  @unique // "Inventory Operator", "Financial + Inventory Operator"
+  description String?
+
+  // Permissions (JSON array of permission strings)
+  permissions Json // ["inventory.view", "inventory.edit", "finance.view", etc.]
+
+  users User[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// ==================== PRODUCT CATALOG ====================
+
+model ProductCategory {
+  id          String  @id @default(uuid())
+  name        String  @unique // "Lithium Battery", "Rectifier Module", etc.
+  code        String  @unique // "LB", "RM", etc. for serial number generation
+  description String?
+  isActive    Boolean @default(true)
+
+  // Specification template (JSON schema defining required/optional specs)
+  specTemplate Json? // {voltage: {type: "select", options: ["48V", "51V"], required: true}, ...}
+
+  // Relationships
+  models ProductModel[]
+  items  Item[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([deletedAt])
+}
+
+model Company {
+  id            String  @id @default(uuid())
+  name          String  @unique // "Vision", "Sacred Sun", "Narada", "Vertiv"
+  code          String? @unique
+  description   String?
+  contactPerson String?
+  email         String?
+  phone         String?
+  address       String?
+  website       String?
+  isActive      Boolean @default(true)
+
+  // Relationships
+  models ProductModel[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([deletedAt])
+}
+
+model ProductModel {
+  id          String  @id @default(uuid())
+  name        String // "V-LFP48100", "SLSIFP48100A", "R48-3000e3"
+  code        String  @unique
+  description String?
+  isActive    Boolean @default(true)
+
+  // Relationships
+  categoryId String
+  category   ProductCategory @relation(fields: [categoryId], references: [id])
+  companyId  String
+  company    Company         @relation(fields: [companyId], references: [id])
+
+  items              Item[]
+  purchaseOrderItems PurchaseOrderItem[] @relation("PurchaseOrderModelItems")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@unique([name, companyId])
+  @@index([categoryId])
+  @@index([companyId])
+  @@index([deletedAt])
+}
+
+// ==================== INVENTORY MANAGEMENT ====================
+
+model Item {
+  id           String @id @default(uuid())
+  serialNumber String @unique // Mandatory, from box or custom format
+  condition    String @default("New") // "New", "Used"
+
+  // Enhanced inventory status tracking
+  inventoryStatus String  @default("Available") // "Available", "Reserved", "Sold", "Delivered"
+  status          String // "In Store", "In Lab", "Handover" (physical location)
+  statusHistory   Json[] // Array of {status, date, userId, notes}
+  repaired        String? // "No", "Yes", "Returned" (only for "In Lab" items)
+
+  // Reservation tracking (when inventoryStatus = "Reserved")
+  reservedAt      DateTime? // When the item was reserved
+  reservedBy      String? // User ID who reserved the item
+  reservedForType String? // Type of document: "Invoice", "PurchaseOrder", etc.
+  reservedForId   String? // ID of the document the item is reserved for
+
+  // Specifications (hybrid approach - JSON for flexibility)
+  specifications Json? // {voltage: "48V", cells: 16, bms: "Supported", ...}
+
+  // Purchase info
+  purchasePrice Decimal?  @db.Decimal(10, 2)
+  purchaseDate  DateTime?
+  inboundDate   DateTime
+
+  // Sale info (when sold/delivered)
+  sellingPrice Decimal?  @db.Decimal(10, 2)
+  outboundDate DateTime?
+
+  // Customer relationship (normalized)
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id])
+
+  // Handover details (when status = "Handover" or "Delivered")
+  handoverTo      String? // External person who receives/picks up the product
+  handoverToNIC   String? // External person's NIC
+  handoverToPhone String? // External person's phone/CELL number
+  handoverBy      String? // Internal company employee who hands over
+  handoverById    String?
+  handoverByUser  User?     @relation("HandoverByUser", fields: [handoverById], references: [id])
+  handoverDetails String? // Handover process details (vehicle info, transport details, etc.)
+  handoverDate    DateTime?
+
+  // Relationships
+  categoryId      String
+  category        ProductCategory @relation(fields: [categoryId], references: [id])
+  modelId         String
+  model           ProductModel    @relation(fields: [modelId], references: [id])
+  vendorId        String?
+  vendor          Vendor?         @relation(fields: [vendorId], references: [id])
+  purchaseOrderId String?
+  purchaseOrder   PurchaseOrder?  @relation(fields: [purchaseOrderId], references: [id])
+
+  // Invoice relationship
+  invoiceItems InvoiceItem[]
+
+  // Inventory movements and status tracking
+  movements      InventoryMovement[]
+  statusTracking InventoryStatusHistory[]
+
+  // Reservations
+  reservations ItemReservation[] @relation("ItemReservations")
+
+  // User tracking
+  createdById String
+  createdBy   User   @relation("CreatedByUser", fields: [createdById], references: [id])
+
+  // Audit
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([status])
+  @@index([inventoryStatus])
+  @@index([categoryId])
+  @@index([modelId])
+  @@index([vendorId])
+  @@index([customerId])
+  @@index([deletedAt])
+}
+
+// Track all inventory status changes for audit trail
+model InventoryStatusHistory {
+  id     String @id @default(uuid())
+  itemId String
+  item   Item   @relation(fields: [itemId], references: [id])
+
+  fromStatus    String?
+  toStatus      String
+  changeReason  String // "INVOICE_CREATED", "INVOICE_CANCELLED", "INVOICE_PAID", "MANUAL", etc.
+  referenceType String? // "Invoice", "Manual", etc.
+  referenceId   String? // Invoice ID, etc.
+
+  changedBy     String
+  changedByUser User     @relation("InventoryStatusChanges", fields: [changedBy], references: [id])
+  changeDate    DateTime @default(now())
+  notes         String?
+
+  createdAt DateTime @default(now())
+
+  @@index([itemId])
+  @@index([referenceType, referenceId])
+  @@index([changeDate])
+  @@index([toStatus])
+}
+
+// ==================== VENDOR/SUPPLIER MANAGEMENT ====================
+
+model Vendor {
+  id            String  @id @default(uuid())
+  name          String  @unique
+  code          String  @unique
+  contactPerson String?
+  email         String?
+  phone         String?
+  address       String?
+  taxNumber     String? // Tax registration number
+  paymentTerms  String? // "Net 30", "Due on Receipt", etc.
+
+  // Financial
+  openingBalance Decimal @default(0) @db.Decimal(10, 2)
+  currentBalance Decimal @default(0) @db.Decimal(10, 2)
+
+  // Relationships
+  items          Item[]
+  purchaseOrders PurchaseOrder[]
+  ledgerEntries  VendorLedger[]
+  bills          Bill[]
+  payments       VendorPayment[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([deletedAt])
+}
+
+// ==================== CUSTOMER MANAGEMENT ====================
+
+model Customer {
+  id      String  @id @default(uuid())
+  name    String
+  email   String?
+  phone   String  @unique
+  address String?
+  nic     String? // National ID
+  company String? // Company name
+
+  // Financial
+  creditLimit    Decimal @default(0) @db.Decimal(10, 2)
+  openingBalance Decimal @default(0) @db.Decimal(10, 2)
+  currentBalance Decimal @default(0) @db.Decimal(10, 2)
+
+  // Relationships
+  items         Item[]
+  invoices      Invoice[]
+  ledgerEntries CustomerLedger[]
+  payments      Payment[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([phone])
+  @@index([nic])
+  @@index([deletedAt])
+}
+
+// ==================== FINANCIAL - GENERAL LEDGER ====================
+
+model Account {
+  id       String    @id @default(uuid())
+  code     String    @unique // "1000", "1100", etc.
+  name     String // "Cash", "Accounts Receivable", etc.
+  type     String // "Asset", "Liability", "Income", "Expense", "Equity"
+  parentId String?
+  parent   Account?  @relation("AccountHierarchy", fields: [parentId], references: [id])
+  children Account[] @relation("AccountHierarchy")
+
+  // Balance
+  openingBalance Decimal @default(0) @db.Decimal(10, 2)
+  currentBalance Decimal @default(0) @db.Decimal(10, 2)
+
+  // Relationships
+  journalEntries JournalEntry[]
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([type])
+  @@index([parentId])
+  @@index([deletedAt])
+}
+
+model JournalEntry {
+  id          String   @id @default(uuid())
+  entryDate   DateTime
+  reference   String? // Invoice#, PO#, etc.
+  description String
+
+  // Double entry
+  accountId String
+  account   Account @relation(fields: [accountId], references: [id])
+  debit     Decimal @default(0) @db.Decimal(10, 2)
+  credit    Decimal @default(0) @db.Decimal(10, 2)
+
+  // Source tracking
+  sourceType String? // "Invoice", "Bill", "Payment", "Manual"
+  sourceId   String? // Reference to source document
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([accountId])
+  @@index([entryDate])
+  @@index([sourceType, sourceId])
+  @@index([deletedAt])
+}
+
+// ==================== PURCHASE MANAGEMENT ====================
+
+model PurchaseOrder {
+  id           String    @id @default(uuid())
+  poNumber     String    @unique
+  orderDate    DateTime
+  expectedDate DateTime?
+  status       String    @default("Draft") // "Draft", "Sent", "Partial", "Completed", "Cancelled"
+
+  // Financial - Enhanced precision for better accuracy
+  subtotal  Decimal @db.Decimal(18, 4)
+  taxAmount Decimal @default(0) @db.Decimal(18, 4)
+  total     Decimal @db.Decimal(18, 4)
+
+  // Track billed amount to enforce SUM(bills) <= PO.total
+  billedAmount Decimal @default(0) @db.Decimal(18, 4)
+
+  // Track received quantities per line item {lineItemId: count}
+  receivedQuantities Json @default("{}")
+
+  // Relationships
+  vendorId  String
+  vendor    Vendor              @relation(fields: [vendorId], references: [id])
+  lineItems PurchaseOrderItem[]
+  items     Item[]
+  bills     Bill[]
+  auditLogs POBillAudit[]       @relation("PurchaseOrderAudits")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([vendorId])
+  @@index([status])
+  @@index([status, deletedAt])
+  @@index([orderDate])
+  @@index([deletedAt])
+}
+
+model PurchaseOrderItem {
+  id String @id @default(uuid())
+
+  // Line item details
+  description    String // Product description
+  quantity       Int     @default(1)
+  unitPrice      Decimal @db.Decimal(10, 2)
+  totalPrice     Decimal @db.Decimal(18, 2) // quantity * unitPrice
+  specifications Json? // Product specifications
+  notes          String? // Additional notes for this line item
+
+  // Purchase Order relationship
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+
+  // Product Model relationship (what we're ordering)
+  productModelId String
+  productModel   ProductModel @relation("PurchaseOrderModelItems", fields: [productModelId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([purchaseOrderId])
+  @@index([productModelId])
+}
+
+model Bill {
+  id         String   @id @default(uuid())
+  billNumber String   @unique
+  billDate   DateTime
+  dueDate    DateTime? // Optional due date for bill payment
+  status     String   @default("Unpaid") // "Unpaid", "Partial", "Paid"
+
+  // Financial - Enhanced precision for consistency
+  subtotal   Decimal @db.Decimal(18, 4)
+  taxAmount  Decimal @default(0) @db.Decimal(18, 4)
+  total      Decimal @db.Decimal(18, 4)
+  paidAmount Decimal @default(0) @db.Decimal(18, 4)
+
+  // Soft-cancel instead of hard delete
+  cancelledAt  DateTime?
+  cancelReason String? // Why was this bill cancelled
+
+  // Relationships
+  vendorId        String
+  vendor          Vendor          @relation(fields: [vendorId], references: [id])
+  purchaseOrderId String?
+  purchaseOrder   PurchaseOrder?  @relation(fields: [purchaseOrderId], references: [id])
+  payments        VendorPayment[]
+  ledgerEntries   VendorLedger[]
+  auditLogs       POBillAudit[]   @relation("BillAudits")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([vendorId])
+  @@index([purchaseOrderId])
+  @@index([status])
+  @@index([status, cancelledAt])
+  @@index([billDate])
+  @@index([cancelledAt])
+  @@index([deletedAt])
+}
+
+// ==================== SALES & INVOICING ====================
+
+model Invoice {
+  id            String   @id @default(uuid())
+  invoiceNumber String   @unique
+  invoiceDate   DateTime
+  dueDate       DateTime
+  status        String   @default("Draft") // "Draft", "Sent", "Partial", "Paid", "Overdue", "Cancelled"
+
+  // Financial - UPGRADED: Use DECIMAL(18,4) for precision consistency
+  subtotal      Decimal @db.Decimal(18, 4)
+  discountType  String? // "Percentage", "Fixed"
+  discountValue Decimal @default(0) @db.Decimal(10, 2)
+
+  // Tax
+  taxType   String  @default("GST") // "GST", "VAT", etc.
+  taxRate   Decimal @default(0) @db.Decimal(5, 2)
+  taxAmount Decimal @default(0) @db.Decimal(18, 4)
+
+  total      Decimal @db.Decimal(18, 4)
+  paidAmount Decimal @default(0) @db.Decimal(18, 4)
+
+  // Terms
+  terms String? @db.Text
+  notes String? @db.Text
+
+  // Soft-cancel mechanism
+  cancelledAt     DateTime?
+  cancelReason    String?
+  cancelledBy     String?
+  cancelledByUser User?     @relation("InvoicesCancelled", fields: [cancelledBy], references: [id])
+
+  // Relationships
+  customerId    String
+  customer      Customer              @relation(fields: [customerId], references: [id])
+  items         InvoiceItem[]
+  payments      Payment[]
+  ledgerEntries CustomerLedger[]
+  auditLogs     InvoicePaymentAudit[]
+
+  // User tracking
+  createdById String
+  createdBy   User   @relation("CreatedByUser", fields: [createdById], references: [id])
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([customerId])
+  @@index([status])
+  @@index([status, cancelledAt])
+  @@index([customerId, status]) // Composite index for faster customer invoice queries
+  @@index([invoiceDate])
+  @@index([dueDate])
+  @@index([cancelledAt])
+  @@index([deletedAt])
+}
+
+model InvoiceItem {
+  id          String  @id @default(uuid())
+  quantity    Int     @default(1)
+  unitPrice   Decimal @db.Decimal(10, 2)
+  total       Decimal @db.Decimal(10, 2)
+  description String?
+
+  // Relationships
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId], references: [id])
+  itemId    String
+  item      Item    @relation(fields: [itemId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([invoiceId])
+  @@index([itemId])
+}
+
+// ==================== PAYMENT MANAGEMENT ====================
+
+model Payment {
+  id            String   @id @default(uuid())
+  paymentNumber String   @unique
+  paymentDate   DateTime
+  amount        Decimal  @db.Decimal(18, 4)
+  method        String // "Cash", "Bank Transfer", "Cheque", "UPI", "Card"
+  reference     String? // Cheque number, transaction ID, UPI ref, etc.
+  notes         String?
+
+  // Relationships
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id])
+  invoiceId  String?
+  invoice    Invoice? @relation(fields: [invoiceId], references: [id])
+
+  // Void mechanism instead of delete
+  voidedAt     DateTime?
+  voidReason   String?
+  voidedBy     String?
+  voidedByUser User?     @relation("PaymentsVoided", fields: [voidedBy], references: [id])
+
+  // User tracking
+  recordedById String
+  recordedBy   User   @relation("RecordedByUser", fields: [recordedById], references: [id])
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([customerId])
+  @@index([invoiceId])
+  @@index([paymentDate])
+  @@index([voidedAt])
+  @@index([deletedAt])
+}
+
+model VendorPayment {
+  id            String   @id @default(uuid())
+  paymentNumber String   @unique
+  paymentDate   DateTime
+  amount        Decimal  @db.Decimal(18, 4)
+  method        String // "Cash", "Bank Transfer", "Cheque"
+  reference     String?
+  notes         String?
+
+  // Relationships
+  vendorId String
+  vendor   Vendor  @relation(fields: [vendorId], references: [id])
+  billId   String?
+  bill     Bill?   @relation(fields: [billId], references: [id])
+
+  // Track who created the payment
+  createdBy     String?
+  createdByUser User?   @relation("VendorPaymentsCreated", fields: [createdBy], references: [id])
+
+  // Void mechanism instead of delete (payments are immutable)
+  voidedAt   DateTime?
+  voidReason String?
+  voidedBy   String?
+
+  auditLogs POBillAudit[] @relation("PaymentAudits")
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  @@index([vendorId])
+  @@index([billId])
+  @@index([paymentDate])
+  @@index([deletedAt])
+  @@index([voidedAt])
+  @@index([createdBy])
+}
+
+// ==================== INVOICE PAYMENT AUDIT TRAIL ====================
+
+model InvoicePaymentAudit {
+  id        String  @id @default(uuid())
+  invoiceId String
+  invoice   Invoice @relation(fields: [invoiceId], references: [id])
+
+  action    String // "INVOICE_CREATED", "INVOICE_CANCELLED", "PAYMENT_RECORDED", "PAYMENT_VOIDED", "STATUS_CHANGED"
+  paymentId String?
+
+  beforeState Json? // Snapshot before change
+  afterState  Json // Snapshot after change
+
+  performedBy     String
+  performedByUser User     @relation("InvoicePaymentAudits", fields: [performedBy], references: [id])
+  performedAt     DateTime @default(now())
+
+  metadata Json? // Additional context (reason, notes, etc.)
+
+  @@index([invoiceId])
+  @@index([paymentId])
+  @@index([performedAt])
+  @@index([action])
+}
+
+// ==================== LEDGER TABLES ====================
+
+model CustomerLedger {
+  id          String   @id @default(uuid())
+  entryDate   DateTime
+  description String
+  debit       Decimal  @default(0) @db.Decimal(10, 2)
+  credit      Decimal  @default(0) @db.Decimal(10, 2)
+  balance     Decimal  @db.Decimal(18, 2)
+
+  // Relationships
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id])
+  invoiceId  String?
+  invoice    Invoice? @relation(fields: [invoiceId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([customerId])
+  @@index([entryDate])
+}
+
+model VendorLedger {
+  id          String   @id @default(uuid())
+  entryDate   DateTime
+  description String
+  debit       Decimal  @default(0) @db.Decimal(10, 2)
+  credit      Decimal  @default(0) @db.Decimal(10, 2)
+  balance     Decimal  @db.Decimal(18, 2)
+
+  // Relationships
+  vendorId String
+  vendor   Vendor  @relation(fields: [vendorId], references: [id])
+  billId   String?
+  bill     Bill?   @relation(fields: [billId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([vendorId])
+  @@index([entryDate])
+}
+
+// ==================== INVENTORY MOVEMENT TRACKING ====================
+
+model InventoryMovement {
+  id           String  @id @default(uuid())
+  itemId       String
+  item         Item    @relation(fields: [itemId], references: [id])
+  movementType String // "PURCHASE_RECEIPT", "SALE", "ADJUSTMENT", "TRANSFER", "HANDOVER"
+  fromStatus   String?
+  toStatus     String
+  quantity     Int     @default(1)
+  reference    String? // PO number, Invoice number, etc.
+  notes        String?
+
+  userId String
+  user   User   @relation("InventoryMovements", fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([itemId])
+  @@index([movementType])
+  @@index([createdAt])
+}
+
+// ==================== ITEM RESERVATION SYSTEM ====================
+
+model ItemReservation {
+  id         String   @id @default(uuid())
+  itemId     String
+  item       Item     @relation("ItemReservations", fields: [itemId], references: [id])
+  sessionId  String // Unique session ID for grouping reservations
+  reservedBy String
+  user       User     @relation("ReservedByUser", fields: [reservedBy], references: [id])
+  reason     String // "INVOICE_CREATION", "MANUAL_HOLD"
+  reservedAt DateTime @default(now())
+  expiresAt  DateTime // Auto-expire reservations after X minutes
+
+  // Optional reference to document being created
+  referenceType String? // "Invoice", "PurchaseOrder", etc.
+  referenceId   String? // ID of the document
+
+  @@unique([itemId, sessionId]) // Prevent double-reservation of same item in same session
+  @@index([itemId])
+  @@index([sessionId])
+  @@index([reservedBy])
+  @@index([expiresAt])
+}
+
+// ==================== PO BILL AUDIT TRAIL ====================
+
+model POBillAudit {
+  id              String        @id @default(uuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation("PurchaseOrderAudits", fields: [purchaseOrderId], references: [id])
+
+  action    String // "BILL_CREATED", "BILL_CANCELLED", "PAYMENT_RECORDED", "PAYMENT_VOIDED", "STATUS_CHANGED"
+  billId    String?
+  bill      Bill?          @relation("BillAudits", fields: [billId], references: [id])
+  paymentId String?
+  payment   VendorPayment? @relation("PaymentAudits", fields: [paymentId], references: [id])
+
+  beforeState Json? // Snapshot before change
+  afterState  Json // Snapshot after change
+
+  performedBy     String
+  performedByUser User     @relation("POBillAudits", fields: [performedBy], references: [id])
+  performedAt     DateTime @default(now())
+
+  metadata Json? // Additional context
+
+  @@index([purchaseOrderId])
+  @@index([billId])
+  @@index([paymentId])
+  @@index([performedAt])
+  @@index([action])
+}
+
+// ==================== SYSTEM SETTINGS ====================
+
+model SystemSettings {
+  id        String   @id @default(uuid())
+  key       String   @unique // "general", "inventory", "finance", "notifications", "backup"
+  value     Json // Settings object for that category
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([key])
+}
